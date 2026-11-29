@@ -1,8 +1,8 @@
 all:
-	mpicc -O3 -fopenmp -Wall -o fire_mpi_omp fire_mpi_omp.c
-	gcc -O3 -fopenmp -Wall -o fire_seq fire_seq.c
+	mpicc -O3 -fopenmp -Wall -o fire_mpi_omp src/fire_mpi_omp.c
+	gcc -O3 -fopenmp -Wall -o fire_seq src/fire_seq.c
 run:
-	mpirun fire_mpi_omp entradas/entrada_carga_grande.txt
+	mpirun ./fire_mpi_omp entradas/entrada_carga_grande.txt
 
 comp:
 	@mkdir -p resultados

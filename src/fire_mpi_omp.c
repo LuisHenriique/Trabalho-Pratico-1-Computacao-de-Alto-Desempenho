@@ -103,6 +103,11 @@ static const unsigned char estado_inicial[] = {
 /* ==========================================================================
  * Declarações das Funções
  * ========================================================================== */
+void preparar_distribuicao(Terreno *mapa, int size, int **sendcounts, int **displs);
+void compartilhar_configuracao(Terreno *mapa, Configuracao *config, int rank);
+Terreno distribuir_terreno(Terreno *mapa, int rank, int size, int *sendcounts, int *displs);
+void reunir_resultados(Terreno *mapa, Terreno *mapa_local, int *sendcounts, int *displs);
+
 static inline unsigned char gerar_cobertura(int index);
 void erro(const char *str);
 
@@ -135,87 +140,23 @@ int main(int argc, char *argv[])
     Configuracao config = {0};
     Estatisticas stats = {0};
     int provided, rank, size;
-    int params[8];
+    int *sendcounts = NULL, *displs = NULL;
 
-    // Inicia o MPI e identifica o processo e o total de processos
     MPI_Init_thread(&argc, &argv, MPI_THREAD_FUNNELED, &provided);
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
     MPI_Comm_size(MPI_COMM_WORLD, &size);
 
-    int *sendcounts = NULL, *displs = NULL;
-    // O processo 0 lê a entrada e prepara a matriz completa
     if (rank == 0) {
-        if (argc != 2) {
-            fprintf(stderr, "Uso: mpirun -np <NPrc> ./fire_mpi_omp <arq_entrada>\n");
-            MPI_Abort(MPI_COMM_WORLD, 1);
-        }
-
+        if (argc != 2)
+            erro("Uso: mpirun -np <NPrc> ./fire_mpi_omp <arq_entrada>");
         mapa = preparar_mundo(argv[1], &config, &stats);
-
-        params[0] = mapa.L;
-        params[1] = mapa.C;
-        params[2] = config.max_passos;
-        params[3] = config.threads;
-        params[4] = config.limiar;
-        params[5] = config.vento.intensidade;
-        params[6] = config.vento.dir_linha;
-        params[7] = config.vento.dir_coluna;
-
-        sendcounts = malloc(size * sizeof(int));
-        displs = malloc(size * sizeof(int));
-        alocar_linhas(mapa.L, mapa.C, size, sendcounts, displs);
+        preparar_distribuicao(&mapa, size, &sendcounts, &displs);
     }
 
-    // Envia os parâmetros da simulação para todos os processos
-    MPI_Bcast(params, 8, MPI_INT, 0, MPI_COMM_WORLD);
-    if (rank != 0) {
-        mapa.L = params[0];
-        mapa.C = params[1];
-        config.max_passos = params[2];
-        config.threads = params[3];
-        config.limiar = params[4];
-        config.vento.intensidade = params[5];
-        config.vento.dir_linha = params[6];
-        config.vento.dir_coluna = params[7];
-    }
-
-    // Divide as linhas da matriz entre os processos
-    int n_linhas_p = mapa.L / size + (rank < (mapa.L % size) ? 1 : 0);
-    int elem_locais = n_linhas_p * mapa.C;
-
-    Terreno mapa_local = {0};
-    mapa_local.L = n_linhas_p;
-    mapa_local.C = mapa.C;
-    aloca_arrays_locais(n_linhas_p, mapa.C, &mapa_local);
-
-    // Distribui os dados da matriz para as partes locais
-    copia_array_local_ui(rank, elem_locais, sendcounts, displs, mapa.cobertura, mapa_local.cobertura);
-    copia_array_local_ui(rank, elem_locais, sendcounts, displs, mapa.estado, &mapa_local.estado[mapa.C]);
-    copia_array_local_ui(rank, elem_locais, sendcounts, displs, mapa.tempo_atual, mapa_local.tempo_atual);
-    copia_array_local_ui(rank, elem_locais, sendcounts, displs, mapa.umidade, mapa_local.umidade);
-
-    MPI_Scatterv(
-        mapa.ativacao, sendcounts, displs, MPI_INT,
-        mapa_local.ativacao, elem_locais, MPI_INT,
-        0, MPI_COMM_WORLD
-    );
-
-    mapa_local.C = mapa.C;
-    mapa_local.L = n_linhas_p;
-
+    compartilhar_configuracao(&mapa, &config, rank);
+    Terreno mapa_local = distribuir_terreno(&mapa, rank, size, sendcounts, displs);
     simular(&config, &stats, &mapa_local, rank, size, mapa.L);
-
-    // Reúne os estados e tempos finais no processo 0
-    MPI_Gatherv(
-        &mapa_local.estado[mapa.C], elem_locais, MPI_UNSIGNED_CHAR,
-        mapa.estado, sendcounts, displs, MPI_UNSIGNED_CHAR,
-        0, MPI_COMM_WORLD
-    );
-    MPI_Gatherv(
-        mapa_local.tempo_atual, elem_locais, MPI_UNSIGNED_CHAR,
-        mapa.tempo_atual, sendcounts, displs, MPI_UNSIGNED_CHAR,
-        0, MPI_COMM_WORLD
-    );
+    reunir_resultados(&mapa, &mapa_local, sendcounts, displs);
 
     if (rank == 0) {
         imprimir_resultados(&mapa, &stats, (long long)mapa.C * mapa.L);
@@ -232,6 +173,89 @@ int main(int argc, char *argv[])
 /* ==========================================================================
  * Implementações
  * ========================================================================== */
+// Prepara as quantidades e os deslocamentos usados na distribuição das faixas
+void preparar_distribuicao(Terreno *mapa, int size, int **sendcounts, int **displs)
+{
+    *sendcounts = malloc(size * sizeof(int));
+    *displs = malloc(size * sizeof(int));
+    alocar_linhas(mapa->L, mapa->C, size, *sendcounts, *displs);
+}
+
+// Compartilha as dimensões e as regras da simulação entre os processos
+void compartilhar_configuracao(Terreno *mapa, Configuracao *config, int rank)
+{
+    int params[8];
+    if (rank == 0) {
+        params[0] = mapa->L;
+        params[1] = mapa->C;
+        params[2] = config->max_passos;
+        params[3] = config->threads;
+        params[4] = config->limiar;
+        params[5] = config->vento.intensidade;
+        params[6] = config->vento.dir_linha;
+        params[7] = config->vento.dir_coluna;
+
+    }
+    MPI_Bcast(params, 8, MPI_INT, 0, MPI_COMM_WORLD);
+    if (rank != 0) {
+        mapa->L = params[0];
+        mapa->C = params[1];
+        config->max_passos = params[2];
+        config->threads = params[3];
+        config->limiar = params[4];
+        config->vento.intensidade = params[5];
+        config->vento.dir_linha = params[6];
+        config->vento.dir_coluna = params[7];
+    }
+
+}
+
+// Reserva a faixa local e distribui seus dados iniciais
+Terreno distribuir_terreno(Terreno *mapa, int rank, int size, int *sendcounts, int *displs)
+{
+    int n_linhas_p = mapa->L / size + (rank < (mapa->L % size) ? 1 : 0);
+    int elem_locais = n_linhas_p * mapa->C;
+
+    Terreno mapa_local = {0};
+    mapa_local.L = n_linhas_p;
+    mapa_local.C = mapa->C;
+    aloca_arrays_locais(n_linhas_p, mapa->C, &mapa_local);
+
+    // Distribui os dados da matriz para as partes locais
+    copia_array_local_ui(rank, elem_locais, sendcounts, displs, mapa->cobertura, mapa_local.cobertura);
+    copia_array_local_ui(rank, elem_locais, sendcounts, displs, mapa->estado, &mapa_local.estado[mapa->C]);
+    copia_array_local_ui(rank, elem_locais, sendcounts, displs, mapa->tempo_atual, mapa_local.tempo_atual);
+    copia_array_local_ui(rank, elem_locais, sendcounts, displs, mapa->umidade, mapa_local.umidade);
+
+    MPI_Scatterv(
+        mapa->ativacao, sendcounts, displs, MPI_INT,
+        mapa_local.ativacao, elem_locais, MPI_INT,
+        0, MPI_COMM_WORLD
+    );
+
+    mapa_local.C = mapa->C;
+    mapa_local.L = n_linhas_p;
+
+    return mapa_local;
+}
+
+// Reúne os estados e tempos finais na matriz do processo 0
+void reunir_resultados(Terreno *mapa, Terreno *mapa_local, int *sendcounts, int *displs)
+{
+    int elem_locais = mapa_local->L * mapa_local->C;
+    MPI_Gatherv(
+        &mapa_local->estado[mapa->C], elem_locais, MPI_UNSIGNED_CHAR,
+        mapa->estado, sendcounts, displs, MPI_UNSIGNED_CHAR,
+        0, MPI_COMM_WORLD
+    );
+    MPI_Gatherv(
+        mapa_local->tempo_atual, elem_locais, MPI_UNSIGNED_CHAR,
+        mapa->tempo_atual, sendcounts, displs, MPI_UNSIGNED_CHAR,
+        0, MPI_COMM_WORLD
+    );
+
+}
+
 void erro(const char *str)
 {
     fprintf(stderr, "%s\n", str);

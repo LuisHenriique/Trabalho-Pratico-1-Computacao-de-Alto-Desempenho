@@ -2,5 +2,6 @@ exec
 fire_omp
 fire_omp_d
 fire_seq
+fire_mpi_omp
 .vscode/*
 .vscode
