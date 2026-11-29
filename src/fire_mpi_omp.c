@@ -3,6 +3,7 @@
 #include <assert.h>
 #include <string.h>
 #include <omp.h>
+#include <mpi.h>
 
 /* ==========================================================================
  * Declarações de Estruturas Auxiliares
@@ -67,6 +68,7 @@ typedef struct {
     Vento vento;
 } Configuracao;
 
+
 typedef struct {
     int passos;
     int combustiveis;
@@ -101,8 +103,17 @@ static const unsigned char estado_inicial[] = {
 /* ==========================================================================
  * Declarações das Funções
  * ========================================================================== */
+void preparar_distribuicao(Terreno *mapa, int size, int **sendcounts, int **displs);
+void compartilhar_configuracao(Terreno *mapa, Configuracao *config, int rank);
+Terreno distribuir_terreno(Terreno *mapa, int rank, int size, int *sendcounts, int *displs);
+void reunir_resultados(Terreno *mapa, Terreno *mapa_local, int *sendcounts, int *displs);
+
 static inline unsigned char gerar_cobertura(int index);
 void erro(const char *str);
+
+void alocar_linhas(int L, int C, int size, int *sendcounts, int *displs);
+void aloca_arrays_locais(int n_linhas_p, int C, Terreno *local_mapa);
+void copia_array_local_ui(int rank, int n_elementos, int *sendcounts, int *displs, unsigned char *array_global, unsigned char *array_local);
 
 void alocar_terreno(Terreno *t, int L, int C);
 void liberar_terreno(Terreno *t);
@@ -114,10 +125,10 @@ void iniciar_fogos(Terreno *t, PosicaoFogo *focos, int n_focos);
 void construir_contencao(Terreno *t, ZonaContencao *contencoes, int n_contencoes);
 int potencial_ignicao(Terreno *t, int linha, int coluna, Vento v);
 int contar_combustiveis(Terreno *t, long long n_cells);
-void processar_celula(Terreno *t, Configuracao *c, long long i, int passo, int *ignicoes_passo, int *pegando_fogo);
+void processar_celula(Terreno *t, Configuracao *c, long long i,int C,  int passo, int *ignicoes_passo, int *pegando_fogo);
 Terreno preparar_mundo(char *arquivo_entrada, Configuracao *c, Estatisticas *s);
 int verificar_fogo(unsigned char *celular, int n_cells);
-void simular(Configuracao *c, Estatisticas *s, Terreno *t);
+void simular(Configuracao *c, Estatisticas *s, Terreno *t, int rank, int size, int L_global);
 void imprimir_resultados(Terreno *t, Estatisticas *s, long long n_cells);
 
 /* ==========================================================================
@@ -125,30 +136,130 @@ void imprimir_resultados(Terreno *t, Estatisticas *s, long long n_cells);
  * ========================================================================== */
 int main(int argc, char *argv[])
 {
-    if(argc != 2)
-        erro("Uso: ./fire_seq nome_arquivo_entrada.txt");
-
-    Configuracao config;
+    Terreno mapa = {0};
+    Configuracao config = {0};
     Estatisticas stats = {0};
+    int provided, rank, size;
+    int *sendcounts = NULL, *displs = NULL;
 
-    Terreno mapa = preparar_mundo(argv[1], &config, &stats);
+    MPI_Init_thread(&argc, &argv, MPI_THREAD_FUNNELED, &provided);
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
 
-    simular(&config, &stats, &mapa);
+    if (rank == 0) {
+        if (argc != 2)
+            erro("Uso: mpirun -np <NPrc> ./fire_mpi_omp <arq_entrada>");
+        mapa = preparar_mundo(argv[1], &config, &stats);
+        preparar_distribuicao(&mapa, size, &sendcounts, &displs);
+    }
 
-    imprimir_resultados(&mapa, &stats, (long long)mapa.C * mapa.L);
+    compartilhar_configuracao(&mapa, &config, rank);
+    Terreno mapa_local = distribuir_terreno(&mapa, rank, size, sendcounts, displs);
+    simular(&config, &stats, &mapa_local, rank, size, mapa.L);
+    reunir_resultados(&mapa, &mapa_local, sendcounts, displs);
 
-    liberar_terreno(&mapa);
+    if (rank == 0) {
+        imprimir_resultados(&mapa, &stats, (long long)mapa.C * mapa.L);
+        liberar_terreno(&mapa);
+        free(sendcounts);
+        free(displs);
+    }
 
+    liberar_terreno(&mapa_local);
+    MPI_Finalize();
     return 0;
 }
 
 /* ==========================================================================
  * Implementações
  * ========================================================================== */
+// Prepara as quantidades e os deslocamentos usados na distribuição das faixas
+void preparar_distribuicao(Terreno *mapa, int size, int **sendcounts, int **displs)
+{
+    *sendcounts = malloc(size * sizeof(int));
+    *displs = malloc(size * sizeof(int));
+    alocar_linhas(mapa->L, mapa->C, size, *sendcounts, *displs);
+}
+
+// Compartilha as dimensões e as regras da simulação entre os processos
+void compartilhar_configuracao(Terreno *mapa, Configuracao *config, int rank)
+{
+    int params[8];
+    if (rank == 0) {
+        params[0] = mapa->L;
+        params[1] = mapa->C;
+        params[2] = config->max_passos;
+        params[3] = config->threads;
+        params[4] = config->limiar;
+        params[5] = config->vento.intensidade;
+        params[6] = config->vento.dir_linha;
+        params[7] = config->vento.dir_coluna;
+
+    }
+    MPI_Bcast(params, 8, MPI_INT, 0, MPI_COMM_WORLD);
+    if (rank != 0) {
+        mapa->L = params[0];
+        mapa->C = params[1];
+        config->max_passos = params[2];
+        config->threads = params[3];
+        config->limiar = params[4];
+        config->vento.intensidade = params[5];
+        config->vento.dir_linha = params[6];
+        config->vento.dir_coluna = params[7];
+    }
+
+}
+
+// Reserva a faixa local e distribui seus dados iniciais
+Terreno distribuir_terreno(Terreno *mapa, int rank, int size, int *sendcounts, int *displs)
+{
+    int n_linhas_p = mapa->L / size + (rank < (mapa->L % size) ? 1 : 0);
+    int elem_locais = n_linhas_p * mapa->C;
+
+    Terreno mapa_local = {0};
+    mapa_local.L = n_linhas_p;
+    mapa_local.C = mapa->C;
+    aloca_arrays_locais(n_linhas_p, mapa->C, &mapa_local);
+
+    // Distribui os dados da matriz para as partes locais
+    copia_array_local_ui(rank, elem_locais, sendcounts, displs, mapa->cobertura, mapa_local.cobertura);
+    copia_array_local_ui(rank, elem_locais, sendcounts, displs, mapa->estado, &mapa_local.estado[mapa->C]);
+    copia_array_local_ui(rank, elem_locais, sendcounts, displs, mapa->tempo_atual, mapa_local.tempo_atual);
+    copia_array_local_ui(rank, elem_locais, sendcounts, displs, mapa->umidade, mapa_local.umidade);
+
+    MPI_Scatterv(
+        mapa->ativacao, sendcounts, displs, MPI_INT,
+        mapa_local.ativacao, elem_locais, MPI_INT,
+        0, MPI_COMM_WORLD
+    );
+
+    mapa_local.C = mapa->C;
+    mapa_local.L = n_linhas_p;
+
+    return mapa_local;
+}
+
+// Reúne os estados e tempos finais na matriz do processo 0
+void reunir_resultados(Terreno *mapa, Terreno *mapa_local, int *sendcounts, int *displs)
+{
+    int elem_locais = mapa_local->L * mapa_local->C;
+    MPI_Gatherv(
+        &mapa_local->estado[mapa->C], elem_locais, MPI_UNSIGNED_CHAR,
+        mapa->estado, sendcounts, displs, MPI_UNSIGNED_CHAR,
+        0, MPI_COMM_WORLD
+    );
+    MPI_Gatherv(
+        mapa_local->tempo_atual, elem_locais, MPI_UNSIGNED_CHAR,
+        mapa->tempo_atual, sendcounts, displs, MPI_UNSIGNED_CHAR,
+        0, MPI_COMM_WORLD
+    );
+
+}
+
 void erro(const char *str)
 {
-    fprintf(stderr,"%s\n", str);
-    exit(1);
+    fprintf(stderr, "%s\n", str);
+    MPI_Abort(MPI_COMM_WORLD, 1);
 }
 
 // Escolhe o tipo de terreno
@@ -158,6 +269,47 @@ static inline unsigned char gerar_cobertura(int index) {
     if (index < 55)  return VEGETACAO_RASTEIRA;
     if (index < 100) return FLORESTA;
     return 0;
+}
+
+// Calcula a quantidade de células e o início da faixa de cada processo
+void alocar_linhas(int L, int C, int size, int *sendcounts, int *displs)
+{
+    int offset = 0;
+    for (int r = 0; r < size; r++) {
+        int linhas_alocadas = L / size + (r < (L % size) ? 1 : 0);
+        sendcounts[r] = linhas_alocadas * C;
+        displs[r] = offset;
+        offset += sendcounts[r];
+    }
+}
+
+// Reserva os vetores locais e as linhas extras de estado
+void aloca_arrays_locais(int n_linhas_p, int C, Terreno *local_mapa)
+{
+    size_t n   = (size_t)n_linhas_p * C;
+    size_t n_h = (size_t)(n_linhas_p + 2) * C;
+
+    local_mapa->estado         = calloc(n_h, sizeof(unsigned char));
+    local_mapa->proximo_estado = calloc(n_h, sizeof(unsigned char));
+    local_mapa->ativacao       = malloc(n * sizeof(int) + 1);   // +1: evita malloc(0) -> NULL
+    local_mapa->cobertura      = malloc(n + 1);
+    local_mapa->umidade        = malloc(n + 1);
+    local_mapa->tempo_atual    = malloc(n + 1);
+    local_mapa->proximo_tempo  = malloc(n + 1);
+
+    assert(local_mapa->estado && local_mapa->proximo_estado && local_mapa->ativacao &&
+           local_mapa->cobertura && local_mapa->umidade &&
+           local_mapa->tempo_atual && local_mapa->proximo_tempo);
+}
+
+// Distribui as partes de um vetor de bytes entre os processos
+void copia_array_local_ui(int rank, int n_elementos, int *sendcounts, int *displs, unsigned char *array_global, unsigned char *array_local)
+{
+    MPI_Scatterv(
+        array_global, sendcounts, displs, MPI_UNSIGNED_CHAR,
+        array_local, n_elementos, MPI_UNSIGNED_CHAR,
+        0, MPI_COMM_WORLD
+    );
 }
 
 // Reserva os vetores usados pelo terreno a ser simulado
@@ -188,12 +340,13 @@ void liberar_terreno(Terreno *t)
     free(t->proximo_tempo);
 }
 
-// Lê as medidas, regras, focos e áreas de contenção a partir do arquivo de entrada
+// Lê as medidas, regras, focos e áreas de contenção do arquivo
 void ler_entrada(FILE *fd, Configuracao *c, Terreno *t, PosicaoFogo **focos, ZonaContencao **contencoes)
 {
-    fscanf(fd, "%d %d %d %d %u %d", &t->L, &t->C, &c->max_passos, &c->threads, &c->seed, &c->limiar);
-    fscanf(fd, "%d %d %d", &c->vento.dir_linha, &c->vento.dir_coluna, &c->vento.intensidade);
-    fscanf(fd, "%d %d", &c->n_focos, &c->n_contencoes);
+    int lidos;
+    lidos = fscanf(fd, "%d %d %d %d %u %d", &t->L, &t->C, &c->max_passos, &c->threads, &c->seed, &c->limiar);
+    lidos = fscanf(fd, "%d %d %d", &c->vento.dir_linha, &c->vento.dir_coluna, &c->vento.intensidade);
+    lidos = fscanf(fd, "%d %d", &c->n_focos, &c->n_contencoes);
 
     if(c->n_focos < 0 || c->n_contencoes < 0)
         erro("Valor invalido na entrada!");
@@ -204,14 +357,15 @@ void ler_entrada(FILE *fd, Configuracao *c, Terreno *t, PosicaoFogo **focos, Zon
     assert(*contencoes);
 
     for(int i = 0; i < c->n_focos; i++)
-        fscanf(fd, "%d %d", &(*focos)[i].linha, &(*focos)[i].coluna);
+        lidos = fscanf(fd, "%d %d", &(*focos)[i].linha, &(*focos)[i].coluna);
     for(int i = 0; i < c->n_contencoes; i++) {
         ZonaContencao *z = &(*contencoes)[i];
-        fscanf(fd, "%d %d %d %d %d", &z->passo, &z->linha_ini, &z->coluna_ini, &z->linha_fim, &z->coluna_fim);
+        lidos = fscanf(fd, "%d %d %d %d %d", &z->passo, &z->linha_ini, &z->coluna_ini, &z->linha_fim, &z->coluna_fim);
     }
+    (void)lidos;
 }
 
-// Confere os limites e evita posições inválidas ou repetidas conforme especificado
+// Confere os limites e evita posições inválidas ou repetidas
 void validar_entrada(Configuracao *c, Terreno *t, PosicaoFogo *focos, ZonaContencao *contencoes)
 {
     if(t->L <= 0 || t->C <= 0 || c->max_passos < 0 || c->threads <= 0 || c->limiar <= 0)
@@ -311,23 +465,18 @@ int potencial_ignicao(Terreno *t, int linha, int coluna, Vento v)
 
     for (int dr = -1; dr <= 1; dr++) {
         for (int dc = -1; dc <= 1; dc++) {
-            int l_viz, c_viz;
-            int prop_l, prop_c;
-            int peso_basico, alinhamento;
-
             if (dr == 0 && dc == 0) continue;
 
-            l_viz = linha + dr;
-            c_viz = coluna + dc;
+            int c_viz = coluna + dc;
+            if (c_viz < 0 || c_viz >= t->C) continue;
 
-            if (l_viz < 0 || l_viz >= t->L || c_viz < 0 || c_viz >= t->C) continue;
 
-            if (t->estado[IDX(l_viz, c_viz, t->C)] == EM_CHAMAS) {
-                prop_l = -dr;
-                prop_c = -dc;
+            if (t->estado[IDX(linha + 1 + dr, c_viz, t->C)] == EM_CHAMAS) {
+                int prop_l = -dr;
+                int prop_c = -dc;
 
-                peso_basico = (abs(prop_l) + abs(prop_c) == 1) ? 10 : 7;
-                alinhamento = (prop_l * v.dir_linha) + (prop_c * v.dir_coluna);
+                int peso_basico = (abs(prop_l) + abs(prop_c) == 1) ? 10 : 7;
+                int alinhamento = (prop_l * v.dir_linha) + (prop_c * v.dir_coluna);
 
                 int peso = peso_basico + (v.intensidade * alinhamento);
                 peso_total += (peso < 1) ? 1 : peso;
@@ -385,28 +534,28 @@ Terreno preparar_mundo(char *arquivo_entrada, Configuracao *c, Estatisticas *s)
 }
 
 // Calcula o próximo estado da célula sem mudar o estado atual
-void processar_celula(Terreno *t, Configuracao *c, long long i, int passo, int *ignicoes_passo, int *pegando_fogo)
+void processar_celula(Terreno *t, Configuracao *c, long long i, int C, int passo, int *ignicoes_passo, int *pegando_fogo)
 {
-    t->proximo_estado[i] = t->estado[i];
+    t->proximo_estado[i+C] = t->estado[i+C];
     t->proximo_tempo[i] = t->tempo_atual[i];
 
     // A contenção protege a célula intacta antes da possível ignição
-    if (t->ativacao[i] == passo && t->estado[i] == INTACTA) {
-        t->proximo_estado[i] = CONTENCAO;
+    if (t->ativacao[i] == passo && t->estado[i+C] == INTACTA) {
+        t->proximo_estado[i+C] = CONTENCAO;
         return;
     }
 
-    // Uma célula intacta pega fogo quando atinge o limite definido
-    if (t->estado[i] == INTACTA && potencial_ignicao(t, i / t->C, i % t->C, c->vento) >= c->limiar) {
-        t->proximo_estado[i] = EM_CHAMAS;
+    // Uma célula intacta pega fogo quando atinge o limiar
+    if (t->estado[i+C] == INTACTA && potencial_ignicao(t, i / t->C, i % t->C, c->vento) >= c->limiar) {
+        t->proximo_estado[i+C] = EM_CHAMAS;
         t->proximo_tempo[i] = tempo_inicial[t->cobertura[i]];
 
         *pegando_fogo = 1;
         (*ignicoes_passo)++;
-    } else if (t->estado[i] == EM_CHAMAS) {
+    } else if (t->estado[i+C] == EM_CHAMAS) {
         // O fogo dura até o tempo de queima chegar a zero
         if (t->tempo_atual[i] == 1) {
-            t->proximo_estado[i] = QUEIMADA;
+            t->proximo_estado[i+C] = QUEIMADA;
         } else {
             *pegando_fogo = 1;
         }
@@ -414,10 +563,9 @@ void processar_celula(Terreno *t, Configuracao *c, long long i, int passo, int *
     }
 }
 
-// Verdadeiro se existe pelo menos uma celula em chamas 
+// Verdadeiro se existe pelo menos uma celula em chamas
 int verificar_fogo(unsigned char *estado, int n_cells)
 {
-	int tem_fogo = 0;
     for (long long i = 0; i < n_cells; i++) {
         if (estado[i] == EM_CHAMAS) {
 			return 1;
@@ -426,50 +574,88 @@ int verificar_fogo(unsigned char *estado, int n_cells)
 	return 0;
 }
 
-// Avança a simulação até acabar o fogo ou atingir o limite de passos
-void simular(Configuracao *c, Estatisticas *s, Terreno *t)
+// Troca as linhas de fronteira com os processos vizinhos
+static inline void trocar_halo(unsigned char *est, int C, int L, int viz_cima, int viz_baixo)
 {
-    long long n_cells = (long long)t->C * t->L;
+    MPI_Sendrecv(&est[C],       C, MPI_UNSIGNED_CHAR, viz_cima,  0,
+                 &est[(L+1)*C], C, MPI_UNSIGNED_CHAR, viz_baixo, 0,
+                 MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+
+    MPI_Sendrecv(&est[L*C],     C, MPI_UNSIGNED_CHAR, viz_baixo, 1,
+                 &est[0],       C, MPI_UNSIGNED_CHAR, viz_cima,  1,
+                 MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+}
+
+// Avança a simulação até acabar o fogo ou atingir o limite de passos
+void simular(Configuracao *c, Estatisticas *s, Terreno *t, int rank, int size, int L_global)
+{
+    const int C = t->C, L = t->L;
+    const long long n_cells = (long long)C * L;
+
+    int viz_cima = MPI_PROC_NULL, viz_baixo = MPI_PROC_NULL;
+    if (L > 0) {
+        if (rank > 0)                         viz_cima  = rank - 1;
+        if (rank < size - 1 && rank + 1 < L_global) viz_baixo = rank + 1;
+    }
+
+    MPI_Barrier(MPI_COMM_WORLD);
     double inicio = omp_get_wtime();
 
-    
-    if (!verificar_fogo(t->estado, n_cells)) {
+    int fogo_local  = (L > 0) ? verificar_fogo(&t->estado[C], n_cells) : 0;
+    int fogo_global = 0;
+    // Verifica se existe fogo em qualquer processo antes do primeiro passo
+    MPI_Allreduce(&fogo_local, &fogo_global, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+
+    if (!fogo_global) {
         s->passos = 0;
         s->tempo_exec = omp_get_wtime() - inicio;
         return;
     }
 
-    int passo;
-	for(passo = 0; passo < c->max_passos; passo++) {
-		int pegando_fogo = 0;
-		int ignicoes_passo = 0;
+    trocar_halo(t->estado, C, L, viz_cima, viz_baixo);
 
-        // Processa cada célula uma vez neste passo
-        for(long long i = 0; i < n_cells; i++) {
-            processar_celula(t, c, i, passo, &ignicoes_passo, &pegando_fogo);
+    int passo = 0;
+    int pegando_fogo = 0;
+    int ignicoes_passo = 0;
+    int continuar = 1;
+
+    // Mantém as threads ativas durante todos os passos
+    #pragma omp parallel num_threads(c->threads) \
+        shared(continuar, passo, n_cells, t, c, s, pegando_fogo, ignicoes_passo, C, L, viz_cima, viz_baixo)
+    while (passo < c->max_passos && continuar) {
+
+        // Processa as células locais e reduz as ignições e a presença de fogo
+        #pragma omp for simd schedule(static) reduction(+:ignicoes_passo) reduction(max:pegando_fogo)
+        for (long long i = 0; i < n_cells; i++)
+            processar_celula(t, c, i, C, passo, &ignicoes_passo, &pegando_fogo);
+
+        // A thread principal combina os resultados e atualiza os dados comuns
+        #pragma omp master
+        {
+            int loc[2] = { ignicoes_passo, pegando_fogo };
+            int glob[2];
+            MPI_Allreduce(loc, glob, 2, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+
+            // Registra as novas ignições e o passo com o maior número delas
+            s->ignicoes += glob[0];
+            if (glob[0] > s->max_ignicoes) {
+                s->max_ignicoes = glob[0];
+                s->passo_mais_ignicoes = passo;
+            }
+
+            // Troca os vetores atuais pelos calculados neste passo
+            unsigned char *te = t->estado;      t->estado      = t->proximo_estado; t->proximo_estado = te;
+            unsigned char *tt = t->tempo_atual; t->tempo_atual = t->proximo_tempo;  t->proximo_tempo  = tt;
+
+            passo++;
+            continuar = (glob[1] > 0);
+            ignicoes_passo = 0;
+            pegando_fogo = 0;
+
+            trocar_halo(t->estado, C, L, viz_cima, viz_baixo);
         }
-
-        // Registra as novas ignições e o passo com o maior número delas
-        s->ignicoes += ignicoes_passo;
-        if (ignicoes_passo > s->max_ignicoes) {
-            s->max_ignicoes = ignicoes_passo;
-            s->passo_mais_ignicoes = passo;
-		}
-
-        // Troca os vetores atuais pelos vetores calculados neste passo
-        unsigned char *temp_est = t->estado;
-        t->estado = t->proximo_estado;
-        t->proximo_estado = temp_est;
-
-        unsigned char *temp_tmp = t->tempo_atual;
-        t->tempo_atual = t->proximo_tempo;
-        t->proximo_tempo = temp_tmp;
-
-
-        if (!pegando_fogo) {
-			passo++;
-            break;
-		}
+        // Aguarda a troca dos vetores e a atualização da condição de parada
+        #pragma omp barrier
     }
 
     s->passos = passo;
